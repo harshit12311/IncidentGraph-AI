@@ -1,6 +1,7 @@
 let applicationChart;
 let statusChart;
 let currentUser = null;
+let lastIncidentSummary = null;
 
 async function initializeDashboard() {
     try {
@@ -40,10 +41,7 @@ async function initializeDashboard() {
 
         await loadDashboard();
         await loadRegisteredWebsites();
-
-        if (currentUser.role === "admin") {
-            await loadDependencyGraph();
-        }
+        await loadRegisteredServers();
     } catch (error) {
         console.error("Authentication check failed:", error);
         window.location.replace("/frontend/login.html");
@@ -135,6 +133,40 @@ function renderIncidents(incidents) {
     }).join("");
 }
 
+function renderOverviewAssets(assets) {
+    const tbody = document.getElementById("overviewAssetsTable");
+    if (!assets.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No monitored assets yet. Add a website or server to get started.</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = assets.map(asset => `
+        <tr>
+            <td>${escapeHTML(asset.name)}</td>
+            <td>${escapeHTML(asset.asset_type)}</td>
+            <td><span class="pill ${healthClass(asset.health_status)}">${escapeHTML(asset.health_status)}</span></td>
+            <td>${escapeHTML(formatDate(asset.last_seen_at))}</td>
+        </tr>
+    `).join("");
+}
+
+function renderOverviewIncidents(incidents) {
+    const tbody = document.getElementById("overviewIncidentsTable");
+    if (!incidents.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No incidents to show.</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = incidents.map(incident => `
+        <tr>
+            <td><button class="incident-link" onclick="viewIncident(&quot;${escapeHTML(incident.incident_id || "")}&quot;)">${escapeHTML(incident.application_name || incident.reasons || "Incident")}</button></td>
+            <td>${escapeHTML(incident.severity || "Not classified")}</td>
+            <td><span class="pill ${statusClass(incident.status)}">${escapeHTML(incident.status || "unknown")}</span></td>
+            <td>${escapeHTML(formatDate(incident.timestamp))}</td>
+        </tr>
+    `).join("");
+}
+
 function renderWebsiteChecks(checks) {
     const tbody = document.getElementById("websiteTable");
 
@@ -155,63 +187,6 @@ function renderWebsiteChecks(checks) {
     `).join("");
 }
 
-function renderComponentHealth(applications, checks, graph) {
-    const tbody = document.getElementById("componentHealthTable");
-    if (!tbody) return;
-
-    const rows = [];
-    const dependencyNames = new Set(
-        (graph.nodes || [])
-            .filter(node => node.type === "dependency")
-            .map(node => node.id)
-    );
-
-    for (const app of applications) {
-        const healthy = Boolean(app.healthy) && Boolean(app.process_running);
-        rows.push(`
-            <tr>
-                <td>${escapeHTML(app.application_name)}</td>
-                <td>Application</td>
-                <td><span class="pill ${healthy ? "healthy" : "unhealthy"}">${healthy ? "Healthy" : "Unhealthy"}</span></td>
-                <td>${app.status_code ?? "—"} / Process ${app.process_running ? "Running" : "Stopped"}</td>
-                <td>CPU ${Number(app.cpu_percent ?? 0).toFixed(1)}% · RAM ${Number(app.memory_percent ?? 0).toFixed(1)}% · Disk ${Number(app.disk_percent ?? 0).toFixed(1)}%</td>
-                <td>${escapeHTML(formatDate(app.checked_at))}</td>
-            </tr>
-        `);
-    }
-
-    const latestChecks = new Map();
-    for (const check of checks) {
-        if (!latestChecks.has(check.website_name)) {
-            latestChecks.set(check.website_name, check);
-        }
-    }
-
-    for (const check of latestChecks.values()) {
-        const available = Boolean(check.available);
-        rows.push(`
-            <tr>
-                <td>${escapeHTML(check.website_name || "—")}</td>
-                <td>${dependencyNames.has(check.website_name) ? "Service Dependency" : "External Website"}</td>
-                <td><span class="pill ${available ? "available" : "failed"}">${available ? "Available" : "Unavailable"}</span></td>
-                <td>${check.status_code ?? "—"}</td>
-                <td>${check.response_time_ms == null ? "—" : Number(check.response_time_ms).toFixed(1) + " ms"}</td>
-                <td>${escapeHTML(formatDate(check.checked_at))}</td>
-            </tr>
-        `);
-    }
-
-    const priority = row =>
-        row.includes("<td>Application</td>") ? 0 :
-        row.includes("<td>Service Dependency</td>") ? 1 : 2;
-
-    rows.sort((a, b) => priority(a) - priority(b));
-
-    tbody.innerHTML = rows.length
-        ? rows.join("")
-        : '<tr><td colspan="6" class="empty-state">No component health data available yet.</td></tr>';
-}
-
 function escapeHTML(value) {
     return String(value).replace(/[&<>"']/g, character => ({
         "&": "&amp;",
@@ -228,7 +203,12 @@ function statusClass(status) {
 }
 
 function healthClass(health) {
-    return String(health).toLowerCase().includes("healthy") ? "healthy" : "unhealthy";
+    const value = String(health).toLowerCase();
+    return value === "healthy" || value === "available"
+        ? "healthy"
+        : value === "unhealthy" || value === "unavailable"
+            ? "unhealthy"
+            : "";
 }
 
 function formatDate(value) {
@@ -241,37 +221,33 @@ async function loadDashboard() {
     const refreshButton = document.getElementById("refreshButton");
     refreshButton.disabled = true;
     refreshButton.textContent = "Loading...";
+    document.getElementById("overviewAssetsTable").innerHTML =
+        '<tr><td colspan="4" class="empty-state">Loading monitored assets...</td></tr>';
+    document.getElementById("overviewIncidentsTable").innerHTML =
+        '<tr><td colspan="4" class="empty-state">Loading recent incidents...</td></tr>';
 
     try {
-        const [incidentSummary, incidentData, websiteSummary, websiteData] =
+        const [overview, incidentSummary, incidentData, websiteSummary, websiteData] =
             await Promise.all([
+                fetchJSON("/overview"),
                 fetchJSON("/incidents/summary"),
                 fetchJSON("/incidents?limit=20"),
                 fetchJSON("/website-checks/summary"),
                 fetchJSON("/website-checks?limit=100")
             ]);
 
-        let applicationHealth = { applications: [] };
-        let dependencyGraph = { nodes: [], edges: [] };
-
-        if (currentUser && currentUser.role === "admin") {
-            [applicationHealth, dependencyGraph] = await Promise.all([
-                fetchJSON("/application-health"),
-                fetchJSON("/dependency-graph")
-            ]);
-        }
-
-        const statuses = incidentSummary.by_status || [];
-        const openCount = statuses
-            .filter(item => String(item.status).toLowerCase() === "open")
-            .reduce((sum, item) => sum + item.incident_count, 0);
-        const resolvedCount = statuses
-            .filter(item => String(item.status).toLowerCase() === "resolved")
-            .reduce((sum, item) => sum + item.incident_count, 0);
-
-        setText("totalIncidents", incidentSummary.total_incidents ?? 0);
-        setText("openIncidents", openCount);
-        setText("resolvedIncidents", resolvedCount);
+        lastIncidentSummary = incidentSummary;
+        setText("overviewTotalAssets", overview.total_monitored_assets ?? 0);
+        setText("overviewHealthyAssets", overview.healthy_assets ?? 0);
+        setText("overviewActiveIncidents", overview.active_incidents ?? 0);
+        setText(
+            "overviewAvailability",
+            overview.availability_percent == null
+                ? "—"
+                : Number(overview.availability_percent).toFixed(1) + "%"
+        );
+        renderOverviewAssets(overview.assets || []);
+        renderOverviewIncidents(overview.recent_incidents || []);
 
         const severityCounts = incidentSummary.by_severity || [];
         const countSeverity = severity =>
@@ -284,13 +260,6 @@ async function loadDashboard() {
         setText("mediumIncidents", countSeverity("Medium"));
         setText("lowIncidents", countSeverity("Low"));
 
-        setText(
-            "websiteAvailability",
-            websiteSummary.availability_percent == null
-                ? "—"
-                : Number(websiteSummary.availability_percent).toFixed(1) + "%"
-        );
-
         setText("totalChecks", websiteSummary.total_checks ?? 0);
         setText("successfulChecks", websiteSummary.successful_checks ?? 0);
         setText("failedChecks", websiteSummary.failed_checks ?? 0);
@@ -299,18 +268,16 @@ async function loadDashboard() {
             Number(websiteSummary.average_response_time_ms || 0).toFixed(1) + " ms"
         );
 
-        createCharts(incidentSummary);
         renderIncidents(incidentData.incidents || []);
         renderWebsiteChecks(websiteData.checks || []);
-        renderComponentHealth(
-            applicationHealth.applications || [],
-            websiteData.checks || [],
-            dependencyGraph
-        );
 
         setText("lastUpdated", "Updated " + new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" }));
     } catch (error) {
         console.error("Dashboard loading failed:", error);
+        document.getElementById("overviewAssetsTable").innerHTML =
+            '<tr><td colspan="4" class="empty-state error-state">Unable to load monitored assets. Check the server connection and retry.</td></tr>';
+        document.getElementById("overviewIncidentsTable").innerHTML =
+            '<tr><td colspan="4" class="empty-state error-state">Unable to load recent incidents.</td></tr>';
         setText("lastUpdated", "Could not load API data. Check server connection.");
     } finally {
         refreshButton.disabled = false;
@@ -319,6 +286,14 @@ async function loadDashboard() {
 }
 
 document.getElementById("refreshButton").addEventListener("click", loadDashboard);
+
+document.querySelectorAll("[data-open-page]").forEach(button => {
+    button.addEventListener("click", () => {
+        const page = button.dataset.openPage;
+        showDashboardPage(page);
+        history.replaceState(null, "", "#" + page);
+    });
+});
 
 const accountMenuButton = document.getElementById("accountMenuButton");
 const accountDropdown = document.getElementById("accountDropdown");
@@ -423,13 +398,16 @@ async function viewIncident(incidentId) {
                 : Number(incident.confidence_percent).toFixed(1) + "%"
         );
         const isWebsiteIncident = String(incident.application_name || "").startsWith("Website:");
+        const isServerIncident = incident.server_id != null;
 
         document.getElementById("applicationCpuCard").hidden = isWebsiteIncident;
         document.getElementById("applicationMemoryCard").hidden = isWebsiteIncident;
         document.getElementById("websiteIncidentEvidence").hidden = !isWebsiteIncident;
+        document.getElementById("serverIncidentEvidence").hidden = !isServerIncident;
         document.getElementById("detailDisk").hidden = isWebsiteIncident;
 
         if (isWebsiteIncident) {
+            const evidence = incident.evidence || {};
             setText("detailWebsiteStatus", "HTTP status: " +
                 (incident.website_status_code ?? "Not recorded"));
             setText("detailWebsiteResponse", "Response time: " +
@@ -438,10 +416,67 @@ async function viewIncident(incidentId) {
                     : Number(incident.website_response_time_ms).toFixed(1) + " ms"));
             setText("detailWebsiteUrl", "Website URL: " +
                 (incident.website_url || "Not recorded"));
+            setText(
+                "detailWebsiteFailure",
+                "Failure type: " + (evidence.failure_type || "Not classified") +
+                (evidence.ssl_days_remaining == null
+                    ? ""
+                    : ` · SSL expires in ${evidence.ssl_days_remaining} days`)
+            );
         } else {
-            setText("detailCPU", Number(incident.cpu_percent || 0).toFixed(1) + "%");
-            setText("detailMemory", Number(incident.memory_percent || 0).toFixed(1) + "%");
-            setText("detailDisk", "Disk usage: " + Number(incident.disk_percent || 0).toFixed(1) + "%");
+            const evidence = incident.evidence || {};
+            const metrics = evidence.metrics || {};
+            const metricValue = (incidentValue, evidenceValue) => {
+                    const value = incidentValue ?? evidenceValue;
+                    return value == null ? "Not recorded" : Number(value).toFixed(1) + "%";
+            };
+            setText("detailCPU", metricValue(incident.cpu_percent, metrics.cpu_percent));
+            setText("detailMemory", metricValue(incident.memory_percent, metrics.memory_percent));
+            setText(
+                    "detailDisk",
+                    "Disk usage: " + metricValue(incident.disk_percent, metrics.disk_percent)
+            );
+            if (isServerIncident) {
+                    const hostDetails = [
+                        metrics.hostname,
+                        metrics.os_name,
+                        metrics.os_version
+                    ].filter(Boolean).join(" · ");
+                    setText(
+                        "detailServerFailure",
+                        "Failure type: " + (evidence.failure_type || "Not classified")
+                    );
+                    setText(
+                        "detailServerHost",
+                        hostDetails ? "Host: " + hostDetails : "Host: Not recorded"
+                    );
+                    setText(
+                        "detailServerUptime",
+                        "Uptime: " + (metrics.uptime_seconds == null
+                            ? "Not recorded"
+                            : Math.floor(metrics.uptime_seconds / 86400) + " days")
+                    );
+                    setText(
+                        "detailServerNetwork",
+                        `Network counters: received ${metrics.network_rx_bytes ?? "not recorded"} bytes · sent ${metrics.network_tx_bytes ?? "not recorded"} bytes`
+                    );
+                    const logs = document.getElementById("detailServerLogs");
+                    const logEntries = evidence.recent_log_evidence || [];
+                    logs.replaceChildren();
+                    if (!logEntries.length) {
+                        const item = document.createElement("li");
+                        item.textContent = "No log evidence recorded.";
+                        logs.appendChild(item);
+                    } else {
+                        logEntries.forEach(log => {
+                            const item = document.createElement("li");
+                            item.textContent =
+                                `[${log.level || "LOG"}] ${log.message || ""} ` +
+                                `(${formatDate(log.source_timestamp || log.received_at)})`;
+                            logs.appendChild(item);
+                        });
+                    }
+            }
         }
 
         setText("detailReason", "Detection reason: " + (incident.reasons || "Not recorded"));
@@ -529,11 +564,44 @@ function renderIncidentTimeline(incident) {
         }
     ];
 
+    const evidence = incident.evidence || {};
+    for (const observation of (evidence.observations || []).slice(-20)) {
+        events.push({
+            title: observation.failure_type || "Failure observation",
+            time: observation.observed_at || observation.detected_at,
+            description: [
+                observation.http_status == null ? "" : `HTTP ${observation.http_status}`,
+                observation.service_name ? `Service ${observation.service_name} stopped` : "",
+                observation.application_name ? `Application ${observation.application_name} failed` : "",
+                observation.response_time_ms == null ? "" : `${observation.response_time_ms} ms`,
+                observation.message || ""
+            ].filter(Boolean).join(" · ") || "Failure was observed by the monitor."
+        });
+    }
+
+    for (const log of (evidence.recent_log_evidence || []).slice(-10)) {
+        events.push({
+            title: `Recorded log · ${log.level || "LOG"}`,
+            time: log.source_timestamp || log.received_at,
+            description: log.message || "Log evidence recorded."
+        });
+    }
+
+    if (evidence.last_success_at) {
+        events.unshift({
+            title: "Last successful check",
+            time: evidence.last_success_at,
+            description: "Most recent successful website check before the outage."
+        });
+    }
+
     if (incident.resolved_at) {
         events.push({
             title: "Incident Resolved",
-            time: incident.resolved_at,
-            description: "Application incident marked as resolved."
+            time: evidence.recovered_at || incident.resolved_at,
+            description: evidence.downtime_seconds == null
+                ? "Incident marked as resolved."
+                : `Incident recovered after ${evidence.downtime_seconds} seconds.`
         });
     } else {
         events.push({
@@ -703,8 +771,6 @@ async function loadDependencyGraph() {
     }
 }
 
-document.addEventListener("DOMContentLoaded", loadDependencyGraph);
-
 async function generateAIInvestigation(incidentId) {
     const button = document.getElementById("generateAIButton");
     const status = document.getElementById("aiInvestigationStatus");
@@ -785,6 +851,7 @@ function showDashboardPage(pageName) {
         incidents: ["incidentsPage"],
         "ai-investigation": ["ai-investigationPage"],
         websites: ["websitesPage"],
+        servers: ["serversPage"],
         "dependency-graph": ["dependency-graphPage"]
     };
 
@@ -808,6 +875,9 @@ function showDashboardPage(pageName) {
     });
 
     if (pageName === "dependency-graph") loadDependencyGraph();
+    if (pageName === "incidents" && lastIncidentSummary) {
+        createCharts(lastIncidentSummary);
+    }
 
     if (pageName === "ai-investigation" && !selectedIncidentId) {
         document.getElementById("aiInvestigationStatus").textContent =
@@ -874,11 +944,14 @@ document.getElementById("addWebsiteForm").addEventListener("submit", async event
             body: JSON.stringify({
                 name: document.getElementById("websiteName").value.trim(),
                 url: document.getElementById("websiteUrl").value.trim(),
-                responsible_use_confirmed: document.getElementById("websiteResponsibleUse").checked
+                responsible_use_confirmed: document.getElementById("websiteResponsibleUse").checked,
+                check_interval_seconds: Number(
+                    document.getElementById("websiteCheckInterval").value
+                )
             })
         });
 
-        message.textContent = "Website registered. Monitoring status is Pending until it becomes reachable.";
+        message.textContent = "Website registered. Monitoring status is Pending until the first check.";
         message.style.color = "#21865b";
         form.reset();
         await loadRegisteredWebsites();
@@ -906,6 +979,89 @@ document.getElementById("registeredWebsitesTable").addEventListener("click", asy
         await loadRegisteredWebsites();
     } catch (error) {
         alert("Could not delete website: " + error.message);
+        button.disabled = false;
+    }
+});
+
+async function loadRegisteredServers() {
+    const tbody = document.getElementById("registeredServersTable");
+    if (!tbody) return;
+
+    try {
+        const data = await fetchJSON("/servers");
+        if (!data.servers.length) {
+            tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No servers registered yet.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = data.servers.map(server => `
+            <tr>
+                <td>${escapeHTML(server.name)}</td>
+                <td><span class="pill ${healthClass(server.status === "online" ? "healthy" : server.status === "offline" ? "unhealthy" : "pending")}">${escapeHTML(server.status)}</span></td>
+                <td>${server.cpu_percent == null ? "—" : Number(server.cpu_percent).toFixed(1) + "%"}</td>
+                <td>${server.memory_percent == null ? "—" : Number(server.memory_percent).toFixed(1) + "%"}</td>
+                <td>${server.disk_percent == null ? "—" : Number(server.disk_percent).toFixed(1) + "%"}</td>
+                <td>${escapeHTML(formatDate(server.last_heartbeat_at))}</td>
+                <td><button type="button" class="secondary-button rotate-server-token" data-server-id="${Number(server.id)}">Rotate token</button></td>
+            </tr>
+        `).join("");
+    } catch (error) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state error-state">Unable to load registered servers.</td></tr>';
+        console.error("Server loading failed:", error);
+    }
+}
+
+document.getElementById("addServerForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
+    const message = document.getElementById("serverFormMessage");
+    button.disabled = true;
+    message.textContent = "Registering server...";
+    document.getElementById("newServerTokenPanel").hidden = true;
+
+    try {
+        const result = await fetchJSON("/servers", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                name: document.getElementById("serverName").value.trim(),
+                heartbeat_timeout_seconds: Number(
+                    document.getElementById("serverHeartbeatTimeout").value
+                )
+            })
+        });
+        document.getElementById("newServerToken").textContent = result.agent_token;
+        document.getElementById("newServerTokenPanel").hidden = false;
+        message.textContent = "Server registered. Copy the token before leaving this page.";
+        form.reset();
+        await loadRegisteredServers();
+        await loadDashboard();
+    } catch (error) {
+        message.textContent = "Server registration failed: " + error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+document.getElementById("registeredServersTable").addEventListener("click", async event => {
+    const button = event.target.closest(".rotate-server-token");
+    if (!button) return;
+    if (!confirm("Rotate this server's token? Its current agent will stop authenticating immediately.")) return;
+
+    button.disabled = true;
+    try {
+        const result = await fetchJSON(
+            `/servers/${encodeURIComponent(button.dataset.serverId)}/rotate-token`,
+            { method: "POST" }
+        );
+        document.getElementById("newServerToken").textContent = result.agent_token;
+        document.getElementById("newServerTokenPanel").hidden = false;
+        document.getElementById("serverFormMessage").textContent =
+            "Token rotated. Update the agent configuration with the new token.";
+    } catch (error) {
+        alert("Token rotation failed: " + error.message);
+    } finally {
         button.disabled = false;
     }
 });

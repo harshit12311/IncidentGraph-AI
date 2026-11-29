@@ -18,6 +18,10 @@ class WebsiteRegistration(BaseModel):
     name: str = Field(min_length=2, max_length=100)
     url: str = Field(min_length=8, max_length=2048)
     responsible_use_confirmed: bool
+    check_interval_seconds: int = Field(default=300, ge=60, le=86400)
+    request_timeout_seconds: int = Field(default=10, ge=1, le=30)
+    expected_status_code: int = Field(default=200, ge=100, le=599)
+    ssl_warning_days: int = Field(default=14, ge=0, le=365)
 
 
 def validate_website_url(url):
@@ -86,10 +90,16 @@ def register_website(
         cursor = connection.execute("""
             INSERT INTO monitored_websites (
                 user_id, name, url, ownership_confirmed,
-                monitoring_status, enabled, created_at
+                monitoring_status, enabled, check_interval_seconds,
+                request_timeout_seconds, expected_status_code,
+                ssl_warning_days, created_at
             )
-            VALUES (?, ?, ?, 1, 'pending', 1, ?)
-        """, (user["id"], data.name.strip(), url, now))
+            VALUES (?, ?, ?, 1, 'pending', 1, ?, ?, ?, ?, ?)
+        """, (
+            user["id"], data.name.strip(), url, data.check_interval_seconds,
+            data.request_timeout_seconds, data.expected_status_code,
+            data.ssl_warning_days, now,
+        ))
 
         website_id = cursor.lastrowid
 
@@ -100,6 +110,10 @@ def register_website(
             "name": data.name.strip(),
             "url": url,
             "monitoring_status": "pending",
+            "check_interval_seconds": data.check_interval_seconds,
+            "request_timeout_seconds": data.request_timeout_seconds,
+            "expected_status_code": data.expected_status_code,
+            "ssl_warning_days": data.ssl_warning_days,
         },
     }
 
@@ -108,7 +122,9 @@ def register_website(
 def list_websites(user=Depends(require_active_user)):
     with get_connection() as connection:
         rows = connection.execute("""
-            SELECT id, name, url, monitoring_status, enabled, created_at
+            SELECT id, name, url, monitoring_status, enabled,
+                   check_interval_seconds, request_timeout_seconds,
+                   expected_status_code, ssl_warning_days, created_at
             FROM monitored_websites
             WHERE user_id = ?
             ORDER BY id DESC

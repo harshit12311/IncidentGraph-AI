@@ -1,7 +1,7 @@
 import sqlite3
 import uuid
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -120,6 +120,21 @@ def initialize_database():
                 error_message TEXT
             )
         """)
+        website_check_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(website_checks)"
+            ).fetchall()
+        }
+        for column, definition in (
+            ("error_type", "TEXT"),
+            ("ssl_expires_at", "TEXT"),
+            ("ssl_days_remaining", "REAL"),
+        ):
+            if column not in website_check_columns:
+                connection.execute(
+                    f"ALTER TABLE website_checks ADD COLUMN {column} {definition}"
+                )
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS application_health (
@@ -413,6 +428,13 @@ def get_website_check_summary():
         }
 
 
+def _decode_incident_evidence(incident):
+    evidence = incident.get("evidence")
+    if evidence:
+        incident["evidence"] = json.loads(evidence)
+    return incident
+
+
 def get_recent_incidents(limit=20):
     with get_connection() as connection:
         rows = connection.execute("""
@@ -422,7 +444,7 @@ def get_recent_incidents(limit=20):
             LIMIT ?
         """, (limit,)).fetchall()
 
-        return [dict(row) for row in rows]
+        return [_decode_incident_evidence(dict(row)) for row in rows]
 
 
 def get_incident_summary():
@@ -477,7 +499,7 @@ def get_incident_by_id(incident_id):
         if row is None:
             return None
 
-        incident = dict(row)
+        incident = _decode_incident_evidence(dict(row))
 
         if incident.get("root_cause_probabilities"):
             import json
@@ -544,7 +566,7 @@ def get_user_recent_incidents(user_id, limit=20):
             LIMIT ?
         """, (user_id, limit)).fetchall()
 
-        return [dict(row) for row in rows]
+        return [_decode_incident_evidence(dict(row)) for row in rows]
 
 
 def get_user_incident_by_id(user_id, incident_id):
@@ -558,7 +580,7 @@ def get_user_incident_by_id(user_id, incident_id):
         if row is None:
             return None
 
-        incident = dict(row)
+        incident = _decode_incident_evidence(dict(row))
 
         if incident.get("root_cause_probabilities"):
             try:
@@ -680,6 +702,310 @@ def record_user_website_check(
         ))
 
 
+def record_user_website_observation(
+    user_id,
+    website_id,
+    website_name,
+    url,
+    status_code,
+    response_time_ms,
+    available,
+    error_type=None,
+    error_message=None,
+    ssl_expires_at=None,
+    ssl_days_remaining=None,
+    ssl_warning_days=14,
+):
+    """Persist one owned website observation and update its outage lifecycle."""
+    now = datetime.now(timezone.utc).isoformat()
+    incident_id = None
+
+    with get_connection() as connection:
+        website = connection.execute("""
+            SELECT id FROM monitored_websites
+            WHERE id = ? AND user_id = ?
+        """, (website_id, user_id)).fetchone()
+        if website is None:
+            raise ValueError("Website does not belong to this user.")
+
+        state = connection.execute("""
+            SELECT * FROM website_monitor_state
+            WHERE website_id = ? AND user_id = ?
+        """, (website_id, user_id)).fetchone()
+
+        last_success_at = state["last_success_at"] if state else None
+        downtime_started_at = state["downtime_started_at"] if state else None
+        consecutive_failures = state["consecutive_failures"] if state else 0
+
+        if available:
+            last_success_at = now
+            consecutive_failures = 0
+            downtime_started_at = None
+        else:
+            consecutive_failures += 1
+            downtime_started_at = downtime_started_at or now
+
+        connection.execute("""
+            INSERT INTO website_checks (
+                website_name, url, checked_at, status_code,
+                response_time_ms, available, error_message,
+                user_id, website_id, error_type, ssl_expires_at,
+                ssl_days_remaining
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            website_name, url, now, status_code, response_time_ms,
+            int(available), error_message, user_id, website_id,
+            error_type, ssl_expires_at, ssl_days_remaining,
+        ))
+
+        connection.execute("""
+            INSERT INTO website_monitor_state (
+                website_id, user_id, last_check_at, last_success_at,
+                consecutive_failures, downtime_started_at, recovered_at,
+                failure_type, ssl_expires_at, ssl_days_remaining
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(website_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                last_check_at = excluded.last_check_at,
+                last_success_at = excluded.last_success_at,
+                consecutive_failures = excluded.consecutive_failures,
+                downtime_started_at = excluded.downtime_started_at,
+                recovered_at = excluded.recovered_at,
+                failure_type = excluded.failure_type,
+                ssl_expires_at = excluded.ssl_expires_at,
+                ssl_days_remaining = excluded.ssl_days_remaining
+        """, (
+            website_id, user_id, now, last_success_at,
+            consecutive_failures, downtime_started_at,
+            now if available and state and state["downtime_started_at"] else None,
+            error_type, ssl_expires_at, ssl_days_remaining,
+        ))
+
+        if available:
+            connection.execute("""
+                UPDATE monitored_websites
+                SET monitoring_status = 'active'
+                WHERE id = ? AND user_id = ?
+            """, (website_id, user_id))
+
+            open_incidents = connection.execute("""
+                SELECT incident_id, evidence FROM incidents
+                WHERE user_id = ? AND website_id = ? AND status = 'open'
+                  AND source_key IS NULL
+            """, (user_id, website_id)).fetchall()
+            for incident in open_incidents:
+                evidence = _decode_json_object(incident["evidence"])
+                evidence["recovered_at"] = now
+                evidence["downtime_seconds"] = max(
+                    0,
+                    int(
+                        (
+                            datetime.fromisoformat(now)
+                            - datetime.fromisoformat(
+                                evidence.get("first_detected_at", now)
+                            )
+                        ).total_seconds()
+                    ),
+                )
+                connection.execute("""
+                    UPDATE incidents
+                    SET status = 'resolved', resolved_at = ?,
+                        last_seen_at = ?, evidence = ?
+                    WHERE incident_id = ? AND user_id = ? AND website_id = ?
+                """, (
+                    now, now, json.dumps(evidence, sort_keys=True),
+                    incident["incident_id"], user_id, website_id,
+                ))
+        else:
+            current = connection.execute("""
+                SELECT incident_id, evidence FROM incidents
+                WHERE user_id = ? AND website_id = ? AND status = 'open'
+                  AND source_key IS NULL
+                ORDER BY id DESC LIMIT 1
+            """, (user_id, website_id)).fetchone()
+
+            previous_evidence = (
+                _decode_json_object(current["evidence"]) if current else {}
+            )
+            observations = previous_evidence.get("observations", [])
+            if not isinstance(observations, list):
+                observations = []
+            observations.append({
+                "observed_at": now,
+                "failure_type": error_type or "website_failure",
+                "http_status": status_code,
+                "response_time_ms": response_time_ms,
+                "message": error_message,
+            })
+            evidence = {
+                **previous_evidence,
+                "failure_type": error_type or "website_failure",
+                "first_detected_at": (
+                    previous_evidence.get("first_detected_at") or now
+                ),
+                "last_success_at": last_success_at,
+                "downtime_started_at": downtime_started_at,
+                "consecutive_failures": consecutive_failures,
+                "ssl_expires_at": ssl_expires_at,
+                "ssl_days_remaining": ssl_days_remaining,
+                "observations": observations[-100:],
+            }
+            reason = error_message or f"Website returned HTTP {status_code}"
+
+            if current:
+                incident_id = current["incident_id"]
+                connection.execute("""
+                    UPDATE incidents
+                    SET last_seen_at = ?, reasons = ?,
+                        health_status = 'unhealthy',
+                        website_status_code = ?,
+                        website_response_time_ms = ?,
+                        website_url = ?, evidence = ?
+                    WHERE incident_id = ? AND user_id = ? AND website_id = ?
+                """, (
+                    now, reason, status_code, response_time_ms, url,
+                    json.dumps(evidence, sort_keys=True),
+                    incident_id, user_id, website_id,
+                ))
+            else:
+                incident_id = (
+                    f"INC-{datetime.now().strftime('%Y%m%d%H%M%S')}-"
+                    f"{uuid.uuid4().hex[:8]}"
+                )
+                connection.execute("""
+                    INSERT INTO incidents (
+                        incident_id, timestamp, application_name, detected,
+                        reasons, cpu_percent, memory_percent, disk_percent,
+                        health_status, status, last_seen_at, severity,
+                        predicted_root_cause, confidence_percent,
+                        website_status_code, website_response_time_ms,
+                        website_url, user_id, website_id, evidence
+                    )
+                    VALUES (?, ?, ?, 1, ?, NULL, NULL, NULL,
+                            'unhealthy', 'open', ?, 'High',
+                            NULL, NULL, ?, ?, ?, ?, ?, ?)
+                """, (
+                    incident_id, now, f"Website: {website_name}", reason,
+                    now, status_code, response_time_ms, url, user_id,
+                    website_id, json.dumps(evidence, sort_keys=True),
+                ))
+
+        certificate_source = f"website:{website_id}:ssl_expiring"
+        if (
+            ssl_days_remaining is not None
+            and ssl_days_remaining <= ssl_warning_days
+        ):
+            existing_certificate = connection.execute("""
+                SELECT timestamp, evidence FROM incidents
+                WHERE user_id = ? AND website_id = ? AND source_key = ?
+                  AND status = 'open'
+            """, (user_id, website_id, certificate_source)).fetchone()
+            previous_certificate_evidence = (
+                _decode_json_object(existing_certificate["evidence"])
+                if existing_certificate else {}
+            )
+            certificate_observations = previous_certificate_evidence.get(
+                "observations", []
+            )
+            if not isinstance(certificate_observations, list):
+                certificate_observations = []
+            certificate_observations.append({
+                "observed_at": now,
+                "ssl_expires_at": ssl_expires_at,
+                "ssl_days_remaining": ssl_days_remaining,
+            })
+            certificate_evidence = json.dumps({
+                **previous_certificate_evidence,
+                "failure_type": "ssl_certificate_expiring",
+                "first_detected_at": (
+                    previous_certificate_evidence.get("first_detected_at")
+                    or (existing_certificate["timestamp"] if existing_certificate else now)
+                ),
+                "observed_at": now,
+                "ssl_expires_at": ssl_expires_at,
+                "ssl_days_remaining": ssl_days_remaining,
+                "observations": certificate_observations[-100:],
+            }, sort_keys=True)
+            certificate_incident_id = (
+                f"INC-{datetime.now().strftime('%Y%m%d%H%M%S')}-"
+                f"{uuid.uuid4().hex[:8]}"
+            )
+            severity = "Critical" if ssl_days_remaining <= 0 else "Medium"
+            connection.execute("""
+                INSERT INTO incidents (
+                    incident_id, timestamp, application_name, detected,
+                    reasons, health_status, status, last_seen_at, severity,
+                    predicted_root_cause, user_id, website_id, website_url,
+                    source_key, evidence
+                )
+                VALUES (?, ?, ?, 1, ?, 'unhealthy', 'open', ?, ?,
+                        NULL, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_key)
+                    WHERE source_key IS NOT NULL AND status = 'open'
+                DO UPDATE SET
+                    last_seen_at = excluded.last_seen_at,
+                    reasons = excluded.reasons,
+                    severity = excluded.severity,
+                    evidence = excluded.evidence
+            """, (
+                certificate_incident_id, now, f"Website: {website_name}",
+                f"TLS certificate expires in {ssl_days_remaining} days",
+                now, severity, user_id, website_id, url, certificate_source,
+                certificate_evidence,
+            ))
+        elif ssl_days_remaining is not None:
+            certificate_incident = connection.execute("""
+                SELECT incident_id, timestamp, evidence FROM incidents
+                WHERE user_id = ? AND website_id = ? AND source_key = ?
+                  AND status = 'open'
+            """, (user_id, website_id, certificate_source)).fetchone()
+            if certificate_incident:
+                certificate_evidence = _decode_json_object(
+                    certificate_incident["evidence"]
+                )
+                certificate_evidence["recovered_at"] = now
+                try:
+                    certificate_evidence["downtime_seconds"] = max(
+                        0,
+                        int(
+                            (
+                                datetime.fromisoformat(now)
+                                - datetime.fromisoformat(
+                                    certificate_evidence.get(
+                                        "first_detected_at",
+                                        certificate_incident["timestamp"],
+                                    )
+                                )
+                            ).total_seconds()
+                        ),
+                    )
+                except (TypeError, ValueError):
+                    certificate_evidence["downtime_seconds"] = None
+                connection.execute("""
+                    UPDATE incidents
+                    SET status = 'resolved', resolved_at = ?, last_seen_at = ?,
+                        evidence = ?
+                    WHERE incident_id = ? AND user_id = ? AND website_id = ?
+                """, (
+                    now, now, json.dumps(certificate_evidence, sort_keys=True),
+                    certificate_incident["incident_id"], user_id, website_id,
+                ))
+
+    return incident_id
+
+
+def _decode_json_object(value):
+    if not value:
+        return {}
+    try:
+        decoded = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
 def save_user_website_incident(
     user_id, website_id, website_name, url,
     status_code, response_time_ms, error_message=None
@@ -766,20 +1092,97 @@ def get_active_user_websites():
     with get_connection() as connection:
         rows = connection.execute("""
             SELECT
-                id AS website_id,
-                user_id,
-                name,
-                url,
-                monitoring_status,
-                200 AS expected_status_code,
-                10 AS timeout_seconds
-            FROM monitored_websites
+                w.id AS website_id,
+                w.user_id,
+                w.name,
+                w.url,
+                w.monitoring_status,
+                w.expected_status_code,
+                w.request_timeout_seconds AS timeout_seconds,
+                w.check_interval_seconds,
+                w.ssl_warning_days
+            FROM monitored_websites AS w
+            LEFT JOIN website_monitor_state AS state
+                ON state.website_id = w.id AND state.user_id = w.user_id
             WHERE enabled = 1
-              AND monitoring_status IN ('pending', 'active')
-            ORDER BY id
+              AND w.monitoring_status IN ('pending', 'active')
+              AND (
+                  state.last_check_at IS NULL
+                  OR julianday('now') - julianday(state.last_check_at)
+                     >= w.check_interval_seconds / 86400.0
+              )
+            ORDER BY w.id
         """).fetchall()
 
         return [dict(row) for row in rows]
+
+
+def get_user_asset_overview(user_id, incident_limit=5):
+    """Return user-scoped assets and recent incidents for the overview page."""
+    with get_connection() as connection:
+        website_rows = connection.execute("""
+            SELECT
+                w.id,
+                w.name,
+                'Website' AS asset_type,
+                CASE
+                    WHEN check_row.available = 1 THEN 'healthy'
+                    WHEN check_row.available = 0 THEN 'unhealthy'
+                    ELSE 'pending'
+                END AS health_status,
+                check_row.checked_at AS last_seen_at
+            FROM monitored_websites w
+            LEFT JOIN website_checks check_row
+                ON check_row.id = (
+                    SELECT MAX(latest.id)
+                    FROM website_checks latest
+                    WHERE latest.website_id = w.id AND latest.user_id = w.user_id
+                )
+            WHERE w.user_id = ? AND w.enabled = 1
+        """, (user_id,)).fetchall()
+        server_rows = connection.execute("""
+            SELECT id, name, 'Server' AS asset_type,
+                   CASE status
+                       WHEN 'online' THEN 'healthy'
+                       WHEN 'offline' THEN 'unhealthy'
+                       ELSE 'pending'
+                   END AS health_status,
+                   last_heartbeat_at AS last_seen_at
+            FROM remote_servers
+            WHERE user_id = ?
+        """, (user_id,)).fetchall()
+
+        assets = [dict(row) for row in website_rows + server_rows]
+        active_incident_row = connection.execute("""
+            SELECT COUNT(*) AS count
+            FROM incidents
+            WHERE user_id = ? AND status = 'open'
+        """, (user_id,)).fetchone()
+        incident_rows = connection.execute("""
+            SELECT incident_id, application_name, reasons, severity,
+                   status, timestamp, last_seen_at
+            FROM incidents
+            WHERE user_id = ?
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?
+        """, (user_id, incident_limit)).fetchall()
+
+    monitored = len(assets)
+    observed = [
+        asset for asset in assets
+        if asset["health_status"] in ("healthy", "unhealthy")
+    ]
+    healthy = sum(asset["health_status"] == "healthy" for asset in assets)
+    return {
+        "assets": assets,
+        "total_monitored_assets": monitored,
+        "healthy_assets": healthy,
+        "active_incidents": active_incident_row["count"],
+        "availability_percent": (
+            round(healthy * 100 / len(observed), 2) if observed else None
+        ),
+        "recent_incidents": [dict(row) for row in incident_rows],
+    }
 
 
 def update_user_website_status(user_id, website_id, status):

@@ -1,10 +1,18 @@
 
+import asyncio
+from contextlib import asynccontextmanager, suppress
+
 from fastapi import FastAPI, Query, Depends
 from backend.auth_routes import router as auth_router
+from backend.server_routes import (
+    router as server_router,
+    server_failure_detection_loop,
+)
 from backend.website_routes import router as website_router
 from backend.permissions import require_active_user, require_admin
 from backend.llm_service import generate_incident_explanation
 from database.auth_schema import initialize_auth_schema, initialize_ownership_schema
+from database.remote_monitoring import initialize_remote_monitoring_schema
 
 from database.storage import (
     initialize_database,
@@ -19,21 +27,36 @@ from database.storage import (
     get_user_incident_summary,
     get_user_recent_website_checks,
     get_user_website_check_summary,
+    get_user_asset_overview,
 )
+
+@asynccontextmanager
+async def lifespan(_app):
+    task = asyncio.create_task(server_failure_detection_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
 
 app = FastAPI(
     title="IncidentGraph AI API",
     description="API for incident monitoring and root cause analysis",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.include_router(auth_router)
 app.include_router(website_router)
+app.include_router(server_router)
 
 # Ensure the incidents table exists when the API starts.
 initialize_database()
 initialize_auth_schema()
 initialize_ownership_schema()
+initialize_remote_monitoring_schema()
 
 
 @app.get("/")
@@ -93,6 +116,11 @@ def incident_summary(user: dict = Depends(require_active_user)):
         if user["role"] == "admin"
         else get_user_incident_summary(user["id"])
     )
+
+
+@app.get("/overview")
+def overview_data(user: dict = Depends(require_active_user)):
+    return get_user_asset_overview(user["id"])
 
 
 @app.get("/website-checks")

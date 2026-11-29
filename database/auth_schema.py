@@ -45,9 +45,47 @@ def initialize_auth_schema():
                         monitoring_status IN ('pending', 'active', 'disabled')
                     ),
                 enabled INTEGER NOT NULL DEFAULT 1,
+                check_interval_seconds INTEGER NOT NULL DEFAULT 300,
+                request_timeout_seconds INTEGER NOT NULL DEFAULT 10,
+                expected_status_code INTEGER NOT NULL DEFAULT 200,
+                ssl_warning_days INTEGER NOT NULL DEFAULT 14,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id)
                     ON DELETE CASCADE
+            )
+        """)
+
+        website_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(monitored_websites)"
+            ).fetchall()
+        }
+        website_migrations = (
+            ("check_interval_seconds", "INTEGER NOT NULL DEFAULT 300"),
+            ("request_timeout_seconds", "INTEGER NOT NULL DEFAULT 10"),
+            ("expected_status_code", "INTEGER NOT NULL DEFAULT 200"),
+            ("ssl_warning_days", "INTEGER NOT NULL DEFAULT 14"),
+        )
+        for column, definition in website_migrations:
+            if column not in website_columns:
+                connection.execute(
+                    f"ALTER TABLE monitored_websites ADD COLUMN {column} {definition}"
+                )
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS website_monitor_state (
+                website_id INTEGER PRIMARY KEY
+                    REFERENCES monitored_websites(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                last_check_at TEXT,
+                last_success_at TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                downtime_started_at TEXT,
+                recovered_at TEXT,
+                failure_type TEXT,
+                ssl_expires_at TEXT,
+                ssl_days_remaining REAL
             )
         """)
 

@@ -16,8 +16,9 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from incident_detection.detector import detect_incident
-from safe_http import safe_get
+from safe_http import safe_check, safe_get
 from database.auth_schema import initialize_auth_schema, initialize_ownership_schema
+from database.remote_monitoring import initialize_remote_monitoring_schema
 from database.storage import (
     initialize_database,
     save_incident,
@@ -29,10 +30,7 @@ from database.storage import (
     resolve_website_incidents,
     save_application_health,
     get_active_user_websites,
-    update_user_website_status,
-    record_user_website_check,
-    save_user_website_incident,
-    resolve_user_website_incidents,
+    record_user_website_observation,
 )
 ML_DIR = BASE_DIR / "ml-model"
 
@@ -345,35 +343,24 @@ def monitor_user_website(website):
     url = website["url"]
     expected_status = website.get("expected_status_code", 200)
     timeout = website.get("timeout_seconds", 10)
-    was_active = website.get("monitoring_status") == "active"
+    observation = safe_check(url, timeout=timeout)
+    status_code = observation["status_code"]
+    response_time_ms = observation["response_time_ms"]
+    error_type = observation["error_type"]
+    error_message = observation["error_message"]
 
-    start_time = time.perf_counter()
-    status_code = None
-    error_message = None
-    available = False
+    available = not error_type and status_code == expected_status
+    if not error_type and status_code != expected_status:
+        error_type = "http_failure"
+        error_message = (
+            f"Unexpected HTTP status: {status_code}; expected {expected_status}"
+        )
+    if available and response_time_ms >= 2000:
+        available = False
+        error_type = "slow_response"
+        error_message = f"Slow response: {response_time_ms} ms"
 
-    try:
-        status_code = safe_get(url, timeout=timeout)
-        available = status_code == expected_status
-
-        if not available:
-            error_message = (
-                f"Unexpected HTTP status: {status_code}; "
-                f"expected {expected_status}"
-            )
-
-        if not was_active and available:
-            update_user_website_status(user_id, website_id, "active")
-            print(f"User website activated: {name}")
-
-    except Exception as error:
-        error_message = f"{type(error).__name__}: {error}"
-
-    response_time_ms = round(
-        (time.perf_counter() - start_time) * 1000, 2
-    )
-
-    record_user_website_check(
+    incident_id = record_user_website_observation(
         user_id=user_id,
         website_id=website_id,
         website_name=name,
@@ -381,27 +368,13 @@ def monitor_user_website(website):
         status_code=status_code,
         response_time_ms=response_time_ms,
         available=available,
+        error_type=error_type,
         error_message=error_message,
+        ssl_expires_at=observation["ssl_expires_at"],
+        ssl_days_remaining=observation["ssl_days_remaining"],
+        ssl_warning_days=website.get("ssl_warning_days", 14),
     )
-
-    if not was_active:
-        print(f"Pending website: {name} | HTTP status: {status_code}")
-        return
-
-    if available:
-        resolved = resolve_user_website_incidents(user_id, website_id)
-        if resolved:
-            print(f"Recovery detected for {name}: resolved {resolved} incident(s).")
-    else:
-        incident_id = save_user_website_incident(
-            user_id=user_id,
-            website_id=website_id,
-            website_name=name,
-            url=url,
-            status_code=status_code,
-            response_time_ms=response_time_ms,
-            error_message=error_message,
-        )
+    if incident_id:
         print(f"User website incident: {incident_id} | {name}")
 
 
@@ -464,6 +437,7 @@ def main():
     initialize_database()
     initialize_auth_schema()
     initialize_ownership_schema()
+    initialize_remote_monitoring_schema()
     config = load_config()
     applications = config["applications"]
     external_websites = config.get("external_websites", [])

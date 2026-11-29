@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>IncidentGraph AI | Incident Monitoring</title>
-    <link rel="stylesheet" href="/frontend/assets/style.css?v=3">
+    <link rel="stylesheet" href="/frontend/assets/style.css?v=4">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -22,6 +22,7 @@
                 <a class="nav-link active" href="#overview" data-page="overview">▦ &nbsp; Overview</a>
                 <a class="nav-link" href="#incidents" data-page="incidents">◉ &nbsp; Incidents</a>
                 <a class="nav-link" href="#websites" data-page="websites">◎ &nbsp; Website Monitoring</a>
+                <a class="nav-link" href="#servers" data-page="servers">▣ &nbsp; Server Monitoring</a>
                 <a class="nav-link admin-only" href="#dependency-graph" data-page="dependency-graph">⌘ &nbsp; Dependency Graph</a>
                 <a class="nav-link" href="#ai-investigation" data-page="ai-investigation">✧ &nbsp; AI Investigation</a>
             </nav>
@@ -69,106 +70,80 @@
 
             <div class="page-section" id="overviewPage">
             <section class="section-heading">
-                <h2>Incident Summary</h2>
+                <div>
+                    <h2>Monitoring Overview</h2>
+                    <p class="subtitle">A current view of your websites, servers and incidents.</p>
+                </div>
                 <span id="lastUpdated">Waiting for data...</span>
             </section>
 
             <section class="stats-grid">
                 <article class="stat-card">
-                    <span class="stat-label">Total Incidents</span>
-                    <strong id="totalIncidents">—</strong>
-                    <span class="stat-note">Recorded incidents</span>
+                    <span class="stat-label">Monitored assets</span>
+                    <strong id="overviewTotalAssets">—</strong>
                 </article>
                 <article class="stat-card">
-                    <span class="stat-label">Open Incidents</span>
-                    <strong id="openIncidents">—</strong>
-                    <span class="stat-note">Require attention</span>
+                    <span class="stat-label">Healthy assets</span>
+                    <strong id="overviewHealthyAssets">—</strong>
                 </article>
                 <article class="stat-card">
-                    <span class="stat-label">Resolved Incidents</span>
-                    <strong id="resolvedIncidents">—</strong>
-                    <span class="stat-note">Successfully resolved</span>
+                    <span class="stat-label">Active incidents</span>
+                    <strong id="overviewActiveIncidents">—</strong>
                 </article>
                 <article class="stat-card">
-                    <span class="stat-label">Website Availability</span>
-                    <strong id="websiteAvailability">—</strong>
-                    <span class="stat-note">Based on recorded checks</span>
+                    <span class="stat-label">Overall availability</span>
+                    <strong id="overviewAvailability">—</strong>
                 </article>
             </section>
 
-            <section class="stats-grid">
-                <article class="stat-card">
-                    <span class="stat-label">Critical Incidents</span>
-                    <strong id="criticalIncidents">0</strong>
-                </article>
-                <article class="stat-card">
-                    <span class="stat-label">High Severity</span>
-                    <strong id="highIncidents">0</strong>
-                </article>
-                <article class="stat-card">
-                    <span class="stat-label">Medium Severity</span>
-                    <strong id="mediumIncidents">0</strong>
-                </article>
-                <article class="stat-card">
-                    <span class="stat-label">Low Severity</span>
-                    <strong id="lowIncidents">0</strong>
-                </article>
-            </section>
-
-            <section class="panel table-panel admin-only">
+            <section class="panel table-panel">
                 <div class="panel-heading">
                     <div>
-                        <h3>Component Health</h3>
-                        <p>Current health of applications and monitored services</p>
+                        <h3>Monitored assets</h3>
+                        <p>Latest known status across your registered websites and servers.</p>
                     </div>
-                    <span class="live-indicator">● Live Monitoring</span>
+                    <div class="overview-actions">
+                        <button type="button" class="secondary-button" data-open-page="websites">Add website</button>
+                        <button type="button" data-open-page="servers">Add server</button>
+                    </div>
                 </div>
                 <div class="table-container">
                     <table>
                         <thead>
                             <tr>
-                                <th>Component</th>
+                                <th>Asset</th>
                                 <th>Type</th>
-                                <th>Status</th>
-                                <th>HTTP Status</th>
-                                <th>Response Time</th>
-                                <th>Last Checked</th>
+                                <th>Health</th>
+                                <th>Last check / heartbeat</th>
                             </tr>
                         </thead>
-                        <tbody id="componentHealthTable">
-                            <tr><td colspan="6" class="empty-state">Loading component health...</td></tr>
+                        <tbody id="overviewAssetsTable">
+                            <tr><td colspan="4" class="empty-state">Loading monitored assets...</td></tr>
                         </tbody>
                     </table>
                 </div>
             </section>
 
-            <section class="charts-grid">
-                <article class="panel">
-                    <div class="panel-heading">
-                        <div>
-                            <h3>Incidents by Application</h3>
-                            <p>Incident distribution across monitored applications</p>
-                        </div>
+            <section class="panel table-panel">
+                <div class="panel-heading">
+                    <div>
+                        <h3>Recent incidents</h3>
+                        <p>Latest detected incidents and their current status.</p>
                     </div>
-                    <div class="chart-container">
-                        <canvas id="applicationChart"></canvas>
-                    </div>
-                </article>
-
-                <article class="panel">
-                    <div class="panel-heading">
-                        <div>
-                            <h3>Incident Status</h3>
-                            <p>Current incident lifecycle summary</p>
-                        </div>
-                    </div>
-                    <div class="chart-container">
-                        <canvas id="statusChart"></canvas>
-                    </div>
-                </article>
+                    <button type="button" class="secondary-button" data-open-page="incidents">View incidents</button>
+                </div>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr><th>Incident</th><th>Severity</th><th>Status</th><th>Time</th></tr>
+                        </thead>
+                        <tbody id="overviewIncidentsTable">
+                            <tr><td colspan="4" class="empty-state">Loading recent incidents...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </section>
-
-                        </div>
+            </div>
 
             <div class="page-section" id="dependency-graphPage" hidden>
             <section class="panel" id="dependencyGraph">
@@ -189,6 +164,22 @@
                         </div>
 
             <div class="page-section" id="incidentsPage" hidden>
+            <section class="stats-grid severity-summary">
+                <article class="stat-card"><span class="stat-label">Critical</span><strong id="criticalIncidents">0</strong></article>
+                <article class="stat-card"><span class="stat-label">High</span><strong id="highIncidents">0</strong></article>
+                <article class="stat-card"><span class="stat-label">Medium</span><strong id="mediumIncidents">0</strong></article>
+                <article class="stat-card"><span class="stat-label">Low</span><strong id="lowIncidents">0</strong></article>
+            </section>
+            <section class="charts-grid incident-analytics">
+                <article class="panel">
+                    <div class="panel-heading"><div><h3>Incidents by Application</h3><p>Incident distribution across monitored applications.</p></div></div>
+                    <div class="chart-container"><canvas id="applicationChart"></canvas></div>
+                </article>
+                <article class="panel">
+                    <div class="panel-heading"><div><h3>Incident Status</h3><p>Current incident lifecycle summary.</p></div></div>
+                    <div class="chart-container"><canvas id="statusChart"></canvas></div>
+                </article>
+            </section>
             <section class="panel table-panel" id="incidents">
                 <div class="panel-heading">
                     <div>
@@ -253,6 +244,17 @@
                     <p id="detailWebsiteStatus">HTTP status: —</p>
                     <p id="detailWebsiteResponse">Response time: —</p>
                     <p id="detailWebsiteUrl">Website URL: —</p>
+                    <p id="detailWebsiteFailure">Failure type: —</p>
+                </div>
+
+                <div class="panel" id="serverIncidentEvidence" hidden>
+                    <h3>Server Failure Evidence</h3>
+                    <p id="detailServerFailure">Failure type: —</p>
+                    <p id="detailServerHost">Host: —</p>
+                    <p id="detailServerUptime">Uptime: —</p>
+                    <p id="detailServerNetwork">Network counters: —</p>
+                    <h4>Recent recorded logs</h4>
+                    <ul id="detailServerLogs"><li>No log evidence recorded.</li></ul>
                 </div>
 
                 <div class="panel">
@@ -280,6 +282,39 @@
 
                         </div>
 
+                        <div class="page-section" id="serversPage" hidden>
+                            <section class="panel">
+                                <div class="panel-heading"><div><h3>Register a server</h3><p>Connect a Linux or Windows host with the IncidentGraph AI agent.</p></div></div>
+                                <form id="addServerForm" class="server-registration-form">
+                                    <label for="serverName">Server name</label>
+                                    <input id="serverName" name="name" type="text" minlength="2" maxlength="100" required placeholder="Production API">
+                                    <label for="serverHeartbeatTimeout">Heartbeat timeout (seconds)</label>
+                                    <input id="serverHeartbeatTimeout" name="heartbeat_timeout_seconds" type="number" min="10" max="3600" value="90" required>
+                                    <button type="submit">Register server</button>
+                                    <p id="serverFormMessage" role="status"></p>
+                                </form>
+                                <section id="newServerTokenPanel" class="one-time-token-panel" hidden>
+                                    <h4>Copy this agent token now</h4>
+                                    <p>The token is shown only once. Store it in the agent's protected configuration.</p>
+                                    <code id="newServerToken"></code>
+                                </section>
+                            </section>
+                            <section class="panel">
+                                <div class="panel-heading"><div><h3>My registered servers</h3><p>Server health is based on the latest authenticated heartbeat.</p></div></div>
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead><tr><th>Name</th><th>Status</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Last heartbeat</th><th>Token</th></tr></thead>
+                                        <tbody id="registeredServersTable"><tr><td colspan="7" class="empty-state">Loading servers...</td></tr></tbody>
+                                    </table>
+                                </div>
+                            </section>
+                            <section class="panel agent-setup">
+                                <h3>Connect the portable agent</h3>
+                                <p>Install the IncidentGraph AI agent on the monitored host. Configure the backend URL and the one-time token locally. The agent sends outbound HTTPS requests; no inbound ports are needed.</p>
+                                <p>Agent installation and configuration are documented in <code>monitoring-agent/portable/README.md</code>.</p>
+                            </section>
+                        </div>
+
             <div class="page-section" id="websitesPage" hidden>
             <section class="panel table-panel" id="websites">
                 <div class="panel-heading">
@@ -298,6 +333,9 @@
                         <label for="websiteUrl">Public website URL</label>
                         <input id="websiteUrl" name="url" type="url" required placeholder="https://example.com">
 
+                        <label for="websiteCheckInterval">Check interval (seconds, 60–86400)</label>
+                        <input id="websiteCheckInterval" name="check_interval_seconds" type="number" min="60" max="86400" value="300" required>
+
                         <label>
                             <input id="websiteResponsibleUse" type="checkbox" required>
                             I confirm this website is publicly accessible and I will monitor it responsibly, respecting applicable terms and usage restrictions.
@@ -306,7 +344,7 @@
                         <button type="submit">Add Website</button>
                         <p id="websiteFormMessage" role="status"></p>
                     </form>
-                    <p class="muted">New websites start as Pending until the monitoring server can reach them. Private and localhost addresses are not allowed.</p>
+                    <p class="muted">New websites are checked every five minutes by default. Private and localhost addresses are not allowed.</p>
                 </section>
 
                 <section class="panel">
@@ -388,6 +426,6 @@
         </main>
     </div>
 
-    <script src="/frontend/assets/dashboard.js?v=9"></script>
+    <script src="/frontend/assets/dashboard.js?v=10"></script>
 </body>
 </html>
