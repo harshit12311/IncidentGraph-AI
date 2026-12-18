@@ -1,6 +1,7 @@
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, Query, Depends
 from backend.auth_routes import router as auth_router
@@ -8,6 +9,7 @@ from backend.server_routes import (
     router as server_router,
     server_failure_detection_loop,
 )
+from backend.website_monitoring import website_monitoring_loop
 from backend.website_routes import router as website_router
 from backend.permissions import require_active_user, require_admin
 from backend.llm_service import generate_incident_explanation
@@ -30,15 +32,54 @@ from database.storage import (
     get_user_asset_overview,
 )
 
+
+logger = logging.getLogger(__name__)
+
+_background_tasks: dict[str, asyncio.Task] = {}
+_lifespan_users = 0
+
+
 @asynccontextmanager
 async def lifespan(_app):
-    task = asyncio.create_task(server_failure_detection_loop())
+    global _background_tasks, _lifespan_users
+
+    if (
+        "server_failure_detection" not in _background_tasks
+        or _background_tasks["server_failure_detection"].done()
+    ):
+        _background_tasks["server_failure_detection"] = asyncio.create_task(
+            server_failure_detection_loop()
+        )
+    if (
+        "website_monitoring" not in _background_tasks
+        or _background_tasks["website_monitoring"].done()
+    ):
+        _background_tasks["website_monitoring"] = asyncio.create_task(
+            website_monitoring_loop()
+        )
+
+    _lifespan_users += 1
     try:
         yield
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        _lifespan_users -= 1
+        if _lifespan_users == 0:
+            tasks = list(_background_tasks.items())
+            for _, task in tasks:
+                task.cancel()
+            results = await asyncio.gather(
+                *(task for _, task in tasks),
+                return_exceptions=True,
+            )
+            for (name, _), result in zip(tasks, results):
+                if isinstance(result, Exception):
+                    logger.error(
+                        "Background worker %s failed during shutdown "
+                        "(error_type=%s).",
+                        name,
+                        type(result).__name__,
+                    )
+            _background_tasks.clear()
 
 
 app = FastAPI(

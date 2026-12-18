@@ -16,7 +16,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from incident_detection.detector import detect_incident
-from safe_http import safe_check, safe_get
+from safe_http import safe_get
 from database.auth_schema import initialize_auth_schema, initialize_ownership_schema
 from database.remote_monitoring import initialize_remote_monitoring_schema
 from database.storage import (
@@ -29,9 +29,9 @@ from database.storage import (
     save_website_incident,
     resolve_website_incidents,
     save_application_health,
-    get_active_user_websites,
-    record_user_website_observation,
 )
+from user_website_monitoring import monitor_user_website
+
 ML_DIR = BASE_DIR / "ml-model"
 
 if str(ML_DIR) not in sys.path:
@@ -335,49 +335,6 @@ def monitor_application(application, metrics):
 
 
 
-def monitor_user_website(website):
-    """Safely monitor one website registered by a platform user."""
-    website_id = website["website_id"]
-    user_id = website["user_id"]
-    name = website["name"]
-    url = website["url"]
-    expected_status = website.get("expected_status_code", 200)
-    timeout = website.get("timeout_seconds", 10)
-    observation = safe_check(url, timeout=timeout)
-    status_code = observation["status_code"]
-    response_time_ms = observation["response_time_ms"]
-    error_type = observation["error_type"]
-    error_message = observation["error_message"]
-
-    available = not error_type and status_code == expected_status
-    if not error_type and status_code != expected_status:
-        error_type = "http_failure"
-        error_message = (
-            f"Unexpected HTTP status: {status_code}; expected {expected_status}"
-        )
-    if available and response_time_ms >= 2000:
-        available = False
-        error_type = "slow_response"
-        error_message = f"Slow response: {response_time_ms} ms"
-
-    incident_id = record_user_website_observation(
-        user_id=user_id,
-        website_id=website_id,
-        website_name=name,
-        url=url,
-        status_code=status_code,
-        response_time_ms=response_time_ms,
-        available=available,
-        error_type=error_type,
-        error_message=error_message,
-        ssl_expires_at=observation["ssl_expires_at"],
-        ssl_days_remaining=observation["ssl_days_remaining"],
-        ssl_warning_days=website.get("ssl_warning_days", 14),
-    )
-    if incident_id:
-        print(f"User website incident: {incident_id} | {name}")
-
-
 def run_cycle(applications, external_websites=None):
     """Run one cycle across applications and external websites."""
     metrics = collect_system_metrics()
@@ -415,14 +372,6 @@ def run_cycle(applications, external_websites=None):
         except Exception as error:
             name = website.get("name", "Unknown website")
             print(f"\nWebsite monitoring failed for {name}: {error}")
-
-    # Monitor websites registered by platform users.
-    for website in get_active_user_websites():
-        try:
-            monitor_user_website(website)
-        except Exception as error:
-            name = website.get("name", "Unknown website")
-            print(f"\nUser website monitoring failed for {name}: {error}")
 
 
 def main():
